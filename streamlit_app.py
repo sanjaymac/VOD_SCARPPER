@@ -882,14 +882,17 @@ def more_footer(key: str, total: int, shown: int, label: str,
 
 
 async def run_search(keyword, limit, selected, vimeo_token, on_update, filters):
-    tasks = {}
+    tasks, caps = {}, {}
     for name in selected:
         mod = PLATFORMS[name]
         if name == "vimeo":
             coro = mod.search(keyword, limit, filters=filters, token=vimeo_token)
         else:
             coro = mod.search(keyword, limit, filters=filters)
-        tasks[asyncio.create_task(asyncio.wait_for(coro, timeout=240))] = name
+        # TikTok's first call installs and starts its signer (npm + Chrome),
+        # which can take a couple of minutes on a fresh instance.
+        caps[name] = 420 if name == "tiktok" else 240
+        tasks[asyncio.create_task(asyncio.wait_for(coro, timeout=caps[name]))] = name
 
     rows, errors = [], {}
     while tasks:
@@ -901,7 +904,7 @@ async def run_search(keyword, limit, selected, vimeo_token, on_update, filters):
                 rows.extend(vids)
                 on_update(name, len(vids), None)
             except asyncio.TimeoutError:
-                errors[name] = "timeout (240s)"
+                errors[name] = f"timeout ({caps[name]}s)"
                 on_update(name, 0, "timeout")
             except Exception as exc:
                 msg = str(exc)[:160] or type(exc).__name__
