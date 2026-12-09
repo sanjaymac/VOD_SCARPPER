@@ -1,3 +1,20 @@
+# Optional secrets: a proxy for hosts that refuse datacenter IPs (Rumble sits
+# behind Cloudflare, so Streamlit Cloud gets a 403 without one).
+import os as _os
+
+try:
+    import streamlit as _st
+
+    for _key in ("RUMBLE_PROXY", "HTTPS_PROXY", "TIKTOK_SIGNER_URL"):
+        try:
+            _value = _st.secrets.get(_key)
+        except Exception:
+            _value = None
+        if _value and not _os.environ.get(_key):
+            _os.environ[_key] = str(_value)
+except Exception:
+    pass
+
 # GitHub's web uploader cannot create folders; when only the root files were
 # uploaded, unpack bundle.zip (platform adapters + copy_ui) next to this file.
 import zipfile as _zipfile
@@ -51,6 +68,7 @@ REFERERS = {
     "odysee": "https://odysee.com/",
     "vimeo": "https://vimeo.com/",
     "archive": "https://archive.org/",
+    "tiktok": "https://www.tiktok.com/",
 }
 PLATFORM_NAMES = {
     "dailymotion": "Dailymotion",
@@ -65,6 +83,7 @@ PLATFORM_NAMES = {
     "archive": "Internet Archive",
     "vimeo": "Vimeo",
     "lykstage": "Lykstage",
+    "tiktok": "TikTok",
 }
 PLATFORM_COLORS = {
     "dailymotion": "#0d0d0d",
@@ -79,6 +98,7 @@ PLATFORM_COLORS = {
     "archive": "#4b5563",
     "vimeo": "#1ab7ea",
     "lykstage": "#7c3aed",
+    "tiktok": "#fe2c55",
 }
 CARDS_PER_PAGE = 8
 PAGE_SIZES = (8, 12, 16, 20)
@@ -569,6 +589,10 @@ def player_url(platform: str, embed_url: str) -> str:
                 "&autoplay=1&muted=1&danmaku=0")
     if platform == "okru":
         return _embed(embed_url, autoplay="1", mute="1")
+    if platform == "tiktok":
+        # TikTok's official player honours autoplay only together with muted.
+        return _embed(embed_url, autoplay="1", muted="1", loop="1",
+                      music_info="0", description="0", rel="0")
     return ""
 
 
@@ -1041,8 +1065,8 @@ def clear_result_filters():
 
 st.title("🌐 Multi-Platform Video Search")
 st.caption("One keyword → Dailymotion · Bilibili · Bilibili TV · Odysee · VK Video · "
-           "OK.ru · Rumble · Febspot · PeerTube · Internet Archive · Vimeo · Lykstage "
-           "(covers + inline player + filters + export)")
+           "OK.ru · Rumble · Febspot · PeerTube · Internet Archive · Vimeo · Lykstage · "
+           "TikTok (covers + inline player + filters + export)")
 
 with st.sidebar:
     st.header("Search")
@@ -1078,9 +1102,13 @@ with st.sidebar:
                "in the title or channel, with exact-phrase matches ranked first. OK.ru "
                "accepts no sort/filter params, so its filters run client-side over up "
                "to ~180 rows; it is reached through Cloudflare DoH (no VPN needed). "
-               "Rumble is read through a browser-fingerprint client to pass its "
-               "Cloudflare check. Vimeo uses a public API token (50 requests/hour) "
-               "and filters duration natively.")
+               "Rumble is read through a browser-fingerprint client; a hosted "
+               "instance usually needs a RUMBLE_PROXY secret because "
+               "Cloudflare rejects datacenter IPs. Vimeo uses a public API token "
+               "(50 requests/hour) and filters duration natively. TikTok needs "
+               "tiktok.com to be reachable (it is geo-blocked in India and "
+               "rejects unsigned calls): a VPN/proxy exit plus a local signer, "
+               "or a TIKTOK_SIGNER_URL secret pointing at one.")
 
     limit = st.slider("Results per platform", 10, 200, 60, step=10)
     vimeo_token = st.text_input(
