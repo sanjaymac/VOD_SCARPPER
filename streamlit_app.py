@@ -5,7 +5,8 @@ import os as _os
 try:
     import streamlit as _st
 
-    for _key in ("RUMBLE_PROXY", "HTTPS_PROXY", "TIKTOK_SIGNER_URL"):
+    for _key in ("RUMBLE_PROXY", "HTTPS_PROXY", "TIKTOK_PROXY",
+                 "TIKTOK_SIGNER_URL"):
         try:
             _value = _st.secrets.get(_key)
         except Exception:
@@ -1108,10 +1109,10 @@ with st.sidebar:
                "Rumble is read through a browser-fingerprint client; a hosted "
                "instance usually needs a RUMBLE_PROXY secret because "
                "Cloudflare rejects datacenter IPs. Vimeo uses a public API token "
-               "(50 requests/hour) and filters duration natively. TikTok needs "
-               "tiktok.com to be reachable (it is geo-blocked in India and "
-               "rejects unsigned calls): a VPN/proxy exit plus a local signer, "
-               "or a TIKTOK_SIGNER_URL secret pointing at one.")
+               "(50 requests/hour) and filters duration natively. TikTok is "
+               "read by loading its own search page in headless Chromium (no "
+               "account needed), so the host must have nodejs/npm/chromium and "
+               "tiktok.com must be reachable (it is geo-blocked in India).")
 
     limit = st.slider("Results per platform", 10, 200, 60, step=10)
     vimeo_token = st.text_input(

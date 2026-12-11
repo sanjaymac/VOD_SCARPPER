@@ -64,26 +64,30 @@ sidebar does not stall on every search while the host stays blocked.
 
 ## TikTok (opt-in)
 
-TikTok is not in the default selection: it needs `tiktok.com` to be reachable
-and it rejects unsigned API calls.
+TikTok is not in the default selection. Its search API refuses plain HTTP
+calls that are not tied to a browsing session (`status_code 2483: Please login
+your account first`), signed or not, so the adapter does what a person does:
+it opens `tiktok.com/search` in headless Chromium and reads the JSON the page
+itself receives. **No account and no manual cookies.**
 
-* **Locally** the adapter starts `tiktok-signature` (Node + Chrome, in
-  `tiktok_tools/`) on `127.0.0.1:8765` and signs every search URL. TikTok is
-  geo-blocked and DNS-poisoned in India, so turn on the VPN or set
-  `HTTPS_PROXY` first.
-* **On Cloud** the same signer runs inside the app: `packages.txt` provides
-  Node, npm and Chromium, and the npm package is fetched on the first TikTok
-  search (about 1-2 minutes, once per reboot). That instance sits outside
-  India, so no VPN is needed there. Give it ~400 MB of spare RAM.
-* If the instance is too small, run the signer on a VPS instead and point the
-  app at it:
+* `packages.txt` installs `nodejs`, `npm` and `chromium`.
+* On the first TikTok search the adapter runs `npm install puppeteer-core`
+  (~2 MB, no browser download) and then drives the system Chromium. That takes
+  a few seconds and repeats after each reboot.
+* The browser keeps a guest profile in `tiktok_tools/profile-vod`, so TikTok
+  sees a normal visitor rather than a bare HTTP client.
+* `tiktok.com` is geo-blocked in India, so a local run needs a VPN or an
+  `HTTPS_PROXY` exit. Streamlit Cloud sits outside India and needs neither.
+* If the Cloud IP is refused (login wall or captcha), add a proxy secret —
+  the browser and the page both use it:
 
   ```toml
-  TIKTOK_SIGNER_URL = "https://your-signer.example.com"
+  TIKTOK_PROXY = "http://user:pass@host:port"
   ```
 
-  Without it the sidebar reports *"TikTok needs a signer (Node + npm)"* and the
-  other twelve platforms are unaffected.
+* If Chromium cannot be installed, set `TIKTOK_SIGNER_URL` to a
+  `tiktok-signature` server instead; that falls back to signed HTTPS, which
+  TikTok now gates more aggressively.
 
 ## Notes
 
