@@ -927,7 +927,7 @@ async def run_search(keyword, limit, selected, vimeo_token, on_update, filters):
             except Exception as exc:
                 # Keep the adapters' own build tags and hints visible; a
                 # 160-char cut used to hide the useful half of the message.
-                msg = str(exc)[:300] or type(exc).__name__
+                msg = str(exc)[:500] or type(exc).__name__
                 errors[name] = msg
                 on_update(name, 0, msg)
     return rows, errors
