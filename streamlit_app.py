@@ -925,7 +925,9 @@ async def run_search(keyword, limit, selected, vimeo_token, on_update, filters):
                 errors[name] = f"timeout ({caps[name]}s)"
                 on_update(name, 0, "timeout")
             except Exception as exc:
-                msg = str(exc)[:160] or type(exc).__name__
+                # Keep the adapters' own build tags and hints visible; a
+                # 160-char cut used to hide the useful half of the message.
+                msg = str(exc)[:300] or type(exc).__name__
                 errors[name] = msg
                 on_update(name, 0, msg)
     return rows, errors
@@ -1201,7 +1203,14 @@ if run:
             st.session_state["applied"] = filters
             st.rerun()
         else:
-            st.warning("No videos matched — try loosening the filters.")
+            if errors:
+                # Never let a real failure masquerade as "your filters matched
+                # nothing": show the adapter's own words.
+                for name, err in errors.items():
+                    label = "Search" if name == "all" else pname(name)
+                    st.error(f"{label} — {err}")
+            else:
+                st.warning("No videos matched — try loosening the filters.")
 
 if "df" in st.session_state:
     df_all = st.session_state["df"]
