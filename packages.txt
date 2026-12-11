@@ -1,4 +1,5 @@
 nodejs
 npm
 chromium
+xvfb
 fonts-liberation
