@@ -18,12 +18,29 @@ except Exception:
 
 # GitHub's web uploader cannot create folders; when only the root files were
 # uploaded, unpack bundle.zip (platform adapters + copy_ui) next to this file.
+# The stamp check means a *new* bundle also replaces an older unpacked tree,
+# which would otherwise be used forever because the folder already exists.
 import zipfile as _zipfile
 from pathlib import Path as _Path
 
 _here = _Path(__file__).resolve().parent
 _bundle = _here / "bundle.zip"
-if _bundle.exists() and not (_here / "platforms").exists():
+_stamp_file = _here / "platforms" / "_build.txt"
+_stamp_want = None
+if _bundle.exists():
+    try:
+        with _zipfile.ZipFile(_bundle) as _z:
+            _stamp_want = _z.read("platforms/_build.txt").decode("utf-8").strip()
+    except Exception:
+        _stamp_want = None
+_stamp_have = None
+if _stamp_file.exists():
+    try:
+        _stamp_have = _stamp_file.read_text(encoding="utf-8").strip()
+    except Exception:
+        _stamp_have = None
+if _bundle.exists() and (not (_here / "platforms").exists()
+                         or (_stamp_want and _stamp_want != _stamp_have)):
     try:
         with _zipfile.ZipFile(_bundle) as _z:
             _z.extractall(_here)
@@ -1077,6 +1094,9 @@ with st.sidebar:
     keyword = st.text_input("Keyword", value="lagu indonesia")
     selected = st.multiselect("Platforms", list(PLATFORMS), default=DEFAULTS,
                               format_func=pname)
+    if "tiktok" in PLATFORMS:
+        st.caption("TikTok adapter build "
+                   + str(getattr(PLATFORMS["tiktok"], "BUILD", "?")))
 
     st.selectbox(
         "Cards per load", PAGE_SIZES, index=PAGE_SIZES.index(CARDS_PER_PAGE),
