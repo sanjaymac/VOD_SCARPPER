@@ -48,16 +48,12 @@ if _bundle.exists() and (not (_here / "platforms").exists()
         pass
 
 import asyncio
-import base64
 import concurrent.futures
-import http.server
 import io
 import json
 import re
-import threading
 import time
-from urllib.parse import (parse_qs, parse_qsl, quote, urlencode, urljoin,
-                          urlparse, urlsplit, urlunsplit)
+from urllib.parse import urlparse
 
 import pandas as pd
 import requests
@@ -271,25 +267,50 @@ def _cover_bytes(url: str, referer: str) -> bytes:
     if r.status_code != 200 or not r.content:
         raise ValueError(f"cover HTTP {r.status_code}")
     im = Image.open(io.BytesIO(r.content)).convert("RGB")
-    # Crop to 16:9 so portrait posters don't break the card grid.
-    im = ImageOps.fit(im, (640, 360), method=Image.LANCZOS)
+    # Cards are ~300px wide, so 480x270 is sharp enough and much lighter than
+    # the old 640x360: less download, decoding and memory per grid.
+    im = ImageOps.fit(im, (480, 270), method=Image.LANCZOS)
     buf = io.BytesIO()
-    im.save(buf, format="JPEG", quality=80)
+    im.save(buf, format="JPEG", quality=75)
     return buf.getvalue()
+
+
+def _cover_referer(url: str, platform: str) -> str:
+    """Referer the thumbnail CDN expects; PeerTube proxies from its own host."""
+    referer = REFERERS.get(platform, "https://www.google.com/")
+    if platform == "peertube" and url.startswith("http"):
+        referer = "{0.scheme}://{0.netloc}/".format(urlparse(url))
+    return referer
 
 
 def cover(url: str, platform: str) -> bytes | None:
     """Fetch a thumbnail server-side: many CDNs reject foreign Referers (ORB)."""
     if not url:
         return None
-    # PeerTube thumbnails are proxied by the instance that returned the row.
-    referer = REFERERS.get(platform, "https://www.google.com/")
-    if platform == "peertube" and url.startswith("http"):
-        referer = "{0.scheme}://{0.netloc}/".format(urlparse(url))
     try:
-        return _cover_bytes(url, referer)
+        return _cover_bytes(url, _cover_referer(url, platform))
     except Exception:
         return None          # not cached: a timeout retries on the next render
+
+
+def prefetch_covers(rows) -> None:
+    """Warm the thumbnails of the cards about to render, in parallel.
+
+    Rendering used to fetch one cover at a time inside the card loop, so a
+    60-card page could spend tens of seconds waiting on CDNs.  The fetches are
+    independent, so they are warmed here and then served from the cache.
+    """
+    jobs: dict[str, str] = {}
+    for r in rows:
+        url = r.get("thumbnail") or ""
+        if url and url not in jobs:
+            jobs[url] = _cover_referer(url, r.get("platform", ""))
+    if len(jobs) < 2:
+        return
+    with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
+        pending = [pool.submit(_cover_bytes, url, referer)
+                   for url, referer in jobs.items()]
+        concurrent.futures.wait(pending, timeout=12)
 
 
 def show_cover(url: str, platform: str):
@@ -303,539 +324,6 @@ def show_cover(url: str, platform: str):
             "align-items:center;justify-content:center;'>no cover</div>",
             unsafe_allow_html=True,
         )
-
-
-_RUMBLE_MEM: dict[str, tuple[str, float]] = {}
-_RUMBLE_LOCK = threading.Lock()
-_FEBSPOT_MEM: dict[str, tuple[str, float]] = {}
-_FEBSPOT_LOCK = threading.Lock()
-EMPTY_TTL = 180.0            # seconds before a failed lookup is retried
-DM_HEADERS = {"User-Agent": UA, "Referer": "https://www.dailymotion.com/"}
-DM_HOSTS = ("dmcdn.net", "dailymotion.com")
-M3U8 = "application/vnd.apple.mpegurl"
-
-
-def _cache_get(cache: dict, lock, key: str) -> str | None:
-    """Cached value, or None when missing/expired (misses expire quickly)."""
-    with lock:
-        item = cache.get(key)
-    if not item:
-        return None
-    value, stamp = item
-    if value or time.time() - stamp < EMPTY_TTL:
-        return value
-    return None
-
-
-def _cache_put(cache: dict, lock, key: str, value: str) -> None:
-    with lock:
-        if len(cache) >= 64:
-            cache.pop(next(iter(cache)))
-        cache[key] = (value, time.time())
-
-
-def dm_allowed(url: str) -> bool:
-    """Only follow https links back into Dailymotion's own media CDN."""
-    return _media_allowed(url, DM_HOSTS)
-
-
-def _media_allowed(url: str, hosts: tuple[str, ...]) -> bool:
-    parts = urlsplit(url)
-    return parts.scheme == "https" and any(
-        parts.netloc.endswith(host) for host in hosts)
-
-
-def febspot_mp4(vid: str) -> str:
-    """Direct MP4 URL for a Febspot video (read from its watch page).
-
-    Febspot embeds the playable URL in ``data-video`` of the watch page.  The
-    page itself sends ``X-Frame-Options: SAMEORIGIN``, so it cannot be framed,
-    but the MP4 lives on a CDN host that allows hotlinking, so a plain
-    ``<video src="…">`` plays it without any proxy.
-    """
-    with _FEBSPOT_LOCK:
-        cached = _FEBSPOT_MEM.get(vid)
-    if cached is not None:
-        return cached
-    url = ""
-    try:
-        r = requests.get(
-            f"https://www.febspot.com/video/{vid}",
-            headers={"User-Agent": UA, "Referer": "https://www.febspot.com/"},
-            timeout=20)
-        hit = re.search(r'data-video="(https://[^"]+\.mp4[^"]*)"', r.text)
-        if hit and _media_allowed(hit.group(1), ("febspot.com",)):
-            url = hit.group(1)
-    except Exception:
-        return ""
-    _cache_put(_FEBSPOT_MEM, _FEBSPOT_LOCK, vid, url)
-    return url
-
-
-def dm_master(vid: str) -> str:
-    """Dailymotion master playlist, rewritten to point back at this server.
-
-    The player host (geo.dailymotion.com) answers 403 on some networks, but
-    the media CDN does not.  The playlist is proxied rather than stitched:
-    Dailymotion serves some videos as fragmented MP4 and others as MPEG-TS,
-    and only a real HLS player (hls.js) can play both.
-    """
-    meta = requests.get(
-        f"https://www.dailymotion.com/player/metadata/video/{vid}",
-        headers=DM_HEADERS, timeout=20).json()
-    url = ((meta.get("qualities") or {}).get("auto") or [{}])[0].get("url")
-    if not url or not dm_allowed(url):
-        return ""
-    text = _cap_renditions(
-        requests.get(url, headers=DM_HEADERS, timeout=20).text)
-    out = []
-    for line in text.splitlines():
-        if line.startswith("http"):
-            line = "/dm/v.m3u8?u=" + quote(line, safe="")
-        out.append(line)
-    return "\n".join(out) + "\n"
-
-
-def dm_variant(url: str) -> str:
-    """Rewrite a rendition playlist so every segment goes through us.
-
-    Segment URIs are relative (``../../../frag(N)/…``), so they are resolved
-    against the playlist URL before being wrapped in ``?u=``.
-    """
-    text = requests.get(url, headers=DM_HEADERS, timeout=20).text
-    out = []
-    for line in text.splitlines():
-        if line.startswith("#EXT-X-MAP:"):
-            line = re.sub(
-                r'URI="([^"]+)"',
-                lambda m: 'URI="/dm/s?u=%s"' % quote(urljoin(url, m.group(1)),
-                                                    safe=""),
-                line)
-        elif line and not line.startswith("#"):
-            line = "/dm/s?u=" + quote(urljoin(url, line), safe="")
-        out.append(line)
-    return "\n".join(out) + "\n"
-
-
-def _cap_renditions(master: str, max_height: int = 720) -> str:
-    """Drop renditions taller than ``max_height`` from an HLS master.
-
-    The hover box is a few hundred pixels wide, so a 1080p opening rendition
-    only delays the first frame.  If nothing fits, the smallest is kept.
-    """
-    head: list[str] = []
-    pairs: list[tuple[int, str, str]] = []
-    lines = master.splitlines()
-    i = 0
-    while i < len(lines):
-        line = lines[i]
-        if (line.startswith("#EXT-X-STREAM-INF:")
-                and i + 1 < len(lines) and lines[i + 1].startswith("http")):
-            hit = re.search(r"RESOLUTION=\d+x(\d+)", line)
-            pairs.append((int(hit.group(1)) if hit else 0, line, lines[i + 1]))
-            i += 2
-            continue
-        head.append(line)
-        i += 1
-    if not pairs:
-        return master
-    keep = ([p for p in pairs if 0 < p[0] <= max_height]
-            or [min(pairs, key=lambda p: p[0] or 10 ** 6)])
-    body: list[str] = []
-    for _, tag, url in keep:
-        body += [tag, url]
-    return "\n".join(head + body) + "\n"
-
-
-def rumble_manifest(slug: str) -> str:
-    """Rumble HLS master playlist text (embedJS config → playlist).
-
-    The master itself lives behind Cloudflare on ``rumble.com``, but every
-    rendition and segment it lists is a plain CDN URL that answers
-    ``Access-Control-Allow-Origin: *``.  Returning the text lets the hover
-    player turn it into a local ``blob:`` and stream straight from the CDN,
-    which also works when the app is deployed and has no local proxy.
-    """
-    with _RUMBLE_LOCK:
-        cached = _RUMBLE_MEM.get(slug)
-    if cached is not None and (cached[0] or time.time() - cached[1] < EMPTY_TTL):
-        return cached[0]
-    try:
-        from curl_cffi import requests as curl_requests
-    except ImportError:
-        return ""
-    text = ""
-    try:
-        session = curl_requests.Session(impersonate="chrome131")
-        try:
-            session.get("https://rumble.com/", timeout=20)
-            r = session.get("https://rumble.com/embedJS/u3/",
-                            params={"request": "video", "ver": "2", "v": slug},
-                            timeout=20)
-            if r.status_code == 200:
-                url = (((r.json().get("u") or {}).get("hls") or {}).get("url")
-                       or "")
-                if url.startswith("https://") and "rumble.com" in url:
-                    playlist = session.get(url, timeout=20)
-                    if playlist.status_code == 200:
-                        text = _cap_renditions(playlist.text)
-        finally:
-            session.close()
-    except Exception:
-        return ""
-    _cache_put(_RUMBLE_MEM, _RUMBLE_LOCK, slug, text)
-    return text
-
-
-class _PreviewHandler(http.server.BaseHTTPRequestHandler):
-    """Tiny local server that proxies Dailymotion's HLS media.
-
-    Dailymotion's CDN sends no CORS headers, so the browser cannot pull its
-    rendition playlists / segments directly; the hover player loads them from
-    here instead.  Only useful when the app itself runs on the same machine as
-    the browser (localhost) — on Streamlit Cloud the covers stay static.
-    """
-
-
-    def log_message(self, *args):
-        pass
-
-    def _send(self, data: bytes, ctype: str) -> None:
-        total = len(data)
-        start, end, status = 0, total - 1, 200
-        hit = re.match(r"bytes=(\d*)-(\d*)", self.headers.get("Range") or "")
-        if hit:
-            start = int(hit.group(1) or 0)
-            end = min(int(hit.group(2) or total - 1), total - 1)
-            status = 206 if start <= end else 200
-            if status == 200:
-                start = 0
-        self.send_response(status)
-        self.send_header("Content-Type", ctype)
-        self.send_header("Content-Length", str(end - start + 1))
-        self.send_header("Accept-Ranges", "bytes")
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Cache-Control", "max-age=3600")
-        if status == 206:
-            self.send_header("Content-Range", f"bytes {start}-{end}/{total}")
-        self.end_headers()
-        try:
-            self.wfile.write(data[start:end + 1])
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-            pass          # the hover was dismissed mid-transfer; nothing to do
-
-    def do_GET(self):
-        parts = urlsplit(self.path)
-        path = parts.path
-        target = (parse_qs(parts.query).get("u") or [""])[0]
-        try:
-            if re.fullmatch(r"/dm/[A-Za-z0-9]+/master\.m3u8", path):
-                body = dm_master(path.split("/")[2])
-                if not body:
-                    self.send_error(404)
-                    return
-                self._send(body.encode(), M3U8)
-                return
-            if path == "/dm/v.m3u8" and dm_allowed(target):
-                self._send(dm_variant(target).encode(), M3U8)
-                return
-            if path == "/dm/s" and dm_allowed(target):
-                r = requests.get(target, headers=DM_HEADERS, timeout=30)
-                self._send(r.content,
-                           r.headers.get("content-type") or "video/mp2t")
-                return
-        except (BrokenPipeError, ConnectionAbortedError, ConnectionResetError):
-            return
-        except Exception:
-            try:
-                self.send_error(502)
-            except OSError:
-                pass
-            return
-        self.send_error(404)
-
-
-@st.cache_resource(show_spinner=False)
-def preview_server() -> int:
-    """Start the preview server once per process; 0 when it cannot bind."""
-    try:
-        httpd = http.server.ThreadingHTTPServer(("127.0.0.1", 0),
-                                                _PreviewHandler)
-    except OSError:
-        return 0
-    threading.Thread(target=httpd.serve_forever, daemon=True).start()
-    return httpd.server_address[1]
-
-
-def _embed(url: str, **params) -> str:
-    """Replace/add query parameters on an embed URL."""
-    parts = urlsplit(url)
-    query = [(k, v) for k, v in parse_qsl(parts.query) if k not in params]
-    query += list(params.items())
-    return urlunsplit((parts.scheme, parts.netloc, parts.path,
-                       urlencode(query), parts.fragment))
-
-
-def player_url(platform: str, embed_url: str) -> str:
-    """Muted autoplay URL for iframe-based previews; "" = no preview.
-
-    Only platforms whose embeds accept a documented mute flag are listed —
-    an unmuted autoplay is blocked by Chrome on hover, so those cards keep
-    their static cover instead of showing a paused player.  Dailymotion,
-    Rumble and Febspot are handled separately (``preview``): their watch
-    pages refuse third-party frames, so their video streams are played in a
-    <video> tag.
-    """
-    if not embed_url:
-        return ""
-    if platform == "vimeo":
-        return _embed(embed_url, autoplay="1", muted="1", dnt="1")
-    if platform == "peertube":
-        return _embed(embed_url, autoplay="1", muted="1", controls="0")
-    if platform == "archive":
-        return _embed(embed_url, autoplay="1", mute="1")
-    if platform == "bilibili":
-        return _embed(embed_url, autoplay="1", muted="1", danmaku="0",
-                      high_quality="1")
-    if platform == "bilibili_tv":
-        # Same player family as bilibili.com, but on the international host;
-        # bilibili.tv URLs carry the aid, which the player resolves to a cid.
-        hit = re.search(r"/video/(\d+)", embed_url)
-        if not hit:
-            return ""
-        return (f"https://player.bilibili.tv/player.html?aid={hit.group(1)}"
-                "&autoplay=1&muted=1&danmaku=0")
-    if platform == "okru":
-        return _embed(embed_url, autoplay="1", mute="1")
-    if platform == "tiktok":
-        # TikTok's official player honours autoplay only together with muted.
-        return _embed(embed_url, autoplay="1", muted="1", loop="1",
-                      music_info="0", description="0", rel="0")
-    return ""
-
-
-def preview(r) -> dict | None:
-    """Hover player descriptor ``{"kind", "src"}``; None = keep the cover.
-
-    Only reads caches for the platforms that need a server-side lookup
-    (Febspot, Rumble): ``prefetch_hover`` warms those before the cards render,
-    so a hover never blocks on the network.
-    """
-    platform = r["platform"]
-    embed_url = r.get("embed_url", "")
-    if platform == "febspot":
-        # build_frame() keeps the id only inside the composite "key".
-        vid = str(r.get("key", "")).split(":", 1)[-1]
-        src = _cache_get(_FEBSPOT_MEM, _FEBSPOT_LOCK, vid) or ""
-        return {"kind": "mp4", "src": src} if src else None
-    if platform == "odysee":
-        watch = r.get("url", "")
-        if not watch.startswith("https://odysee.com/"):
-            return None
-        embed = watch.replace("https://odysee.com/",
-                              "https://odysee.com/$/embed/", 1)
-        return {"kind": "iframe",
-                "src": _embed(embed, autoplay="true", muted="true")}
-    if platform == "dailymotion":
-        vid = embed_url.rsplit("video=", 1)[-1].split("&")[0].strip("/")
-        port = preview_server()
-        if not vid or not port:
-            return None
-        return {"kind": "hls",
-                "src": f"http://127.0.0.1:{port}/dm/{vid}/master.m3u8"}
-    if platform == "rumble":
-        hit = re.search(r"/embed/v([A-Za-z0-9]+)", embed_url)
-        if not hit:
-            return None
-        text = _cache_get(_RUMBLE_MEM, _RUMBLE_LOCK, hit.group(1)) or ""
-        return {"kind": "hls", "src": "", "pl": text} if text else None
-    src = player_url(platform, embed_url)
-    return {"kind": "iframe", "src": src} if src else None
-
-
-def prefetch_hover(rows) -> None:
-    """Resolve the hover MP4s of the cards about to render, in parallel.
-
-    Febspot and Rumble both need one HTML/JSON fetch per video.  Doing that
-    inside ``preview`` would stall the render one card at a time, so the batch
-    is warmed here with a small thread pool and a hard time limit; whatever is
-    not ready simply keeps its static cover.
-    """
-    jobs: dict[str, list[str]] = {"febspot": [], "rumble": []}
-    for r in rows:
-        platform = r["platform"]
-        if platform == "febspot":
-            vid = str(r.get("key", "")).split(":", 1)[-1]
-            if vid and _cache_get(_FEBSPOT_MEM, _FEBSPOT_LOCK, vid) is None:
-                jobs["febspot"].append(vid)
-        elif platform == "rumble":
-            hit = re.search(r"/embed/v([A-Za-z0-9]+)", r.get("embed_url", ""))
-            if (hit and _cache_get(_RUMBLE_MEM, _RUMBLE_LOCK,
-                                   hit.group(1)) is None):
-                jobs["rumble"].append(hit.group(1))
-    pending = []
-    if jobs["febspot"] or jobs["rumble"]:
-        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
-            pending += [pool.submit(febspot_mp4, v) for v in jobs["febspot"]]
-            pending += [pool.submit(rumble_manifest, s) for s in jobs["rumble"]]
-            concurrent.futures.wait(pending, timeout=8)
-
-
-# Runs in the app page itself (not the sandboxed cover iframe) so Chrome lets
-# the preview autoplay muted.  iframe previews get a player iframe; Dailymotion
-# and Rumble get a <video> fed by hls.js through the local preview server.
-HOVER_PLAYER_JS = """
-(function () {
-  var box = null, owner = null, hls = null;
-  function clear() {
-    if (hls) { try { hls.destroy(); } catch (e) {} hls = null; }
-    if (box) { box.remove(); box = null; }
-    owner = null;
-  }
-  function loadHls(cb) {
-    if (window.Hls) { cb(window.Hls); return; }
-    var p = window.__hlsPending;
-    if (!p) {
-      p = window.__hlsPending = { cbs: [] };
-      var s = document.createElement("script");
-      s.src = "https://cdn.jsdelivr.net/npm/hls.js@1.5.20/dist/hls.min.js";
-      s.onload = function () {
-        p.cbs.forEach(function (f) { try { f(window.Hls); } catch (e) {} });
-        p.cbs = [];
-      };
-      s.onerror = function () {
-        p.cbs.forEach(function (f) { try { f(null); } catch (e) {} });
-        p.cbs = [];
-      };
-      document.head.appendChild(s);
-    }
-    p.cbs.push(cb);
-  }
-  window.__hoverPlay = function (kind, src, r, who, poster, pl) {
-    clear();
-    /* Dailymotion's media proxy only exists next to a local browser; when the
-       app is deployed (Streamlit Cloud) 127.0.0.1 is the visitor's own machine,
-       so those cards keep their static cover instead of a black box. */
-    if (src.indexOf("http://127.0.0.1:") === 0) {
-      var host = location.hostname;
-      if (host !== "127.0.0.1" && host !== "localhost" && host !== "::1") {
-        return;
-      }
-    }
-    if (!src && pl) {
-      src = URL.createObjectURL(new Blob([pl], {
-        type: "application/vnd.apple.mpegurl" }));
-    }
-    var cw = Math.max(r[2], 320);
-    var ch = Math.max(Math.round(cw * 9 / 16), Math.round(r[3]));
-    var cx = r[0] + r[2] / 2, cy = r[1] + r[3] / 2;
-    var l = Math.min(Math.max(cx - cw / 2, 8),
-                     Math.max(window.innerWidth - cw - 8, 8));
-    var t = Math.min(Math.max(cy - ch / 2, 8),
-                     Math.max(window.innerHeight - ch - 8, 8));
-    var css = "position:fixed;border:0;background:#000;border-radius:8px;" +
-              "z-index:2147483000;left:" + l + "px;top:" + t +
-              "px;width:" + cw + "px;height:" + ch + "px";
-    owner = who;
-    if (kind === "iframe") {
-      var f = document.createElement("iframe");
-      f.src = src;
-      f.allow = "autoplay; encrypted-media; picture-in-picture";
-      f.allowFullscreen = true;
-      f.style.cssText = css;
-      f.addEventListener("mouseleave", function () { window.__hoverStop(who); });
-      box = f;
-      document.body.appendChild(f);
-      return;
-    }
-    var v = document.createElement("video");
-    v.muted = true; v.defaultMuted = true; v.autoplay = true; v.loop = true;
-    v.playsInline = true;
-    v.setAttribute("playsinline", "");
-    v.setAttribute("muted", "");
-    if (poster) { v.poster = poster; }
-    v.style.cssText = css + "object-fit:cover;";
-    v.addEventListener("mouseleave", function () { window.__hoverStop(who); });
-    box = v;
-    document.body.appendChild(v);
-    if (kind === "mp4") {
-      v.src = src;
-      v.play().catch(function () {});
-      return;
-    }
-    loadHls(function (Hls) {
-      if (owner !== who || !Hls) { return; }
-      hls = new Hls({ maxBufferLength: 8, capLevelToPlayerSize: true });
-      hls.loadSource(src);
-      hls.attachMedia(v);
-      hls.on(Hls.Events.MANIFEST_PARSED, function () {
-        if (owner === who) { v.play().catch(function () {}); }
-      });
-    });
-  };
-  window.__hoverStop = function (who) { if (owner === who) { clear(); } };
-  window.addEventListener("scroll", clear, { passive: true });
-})();
-"""
-
-HOVER_HTML = """<style>
-html,body{margin:0;padding:0;background:transparent;overflow:hidden}
-#b{position:relative;width:100%;border-radius:8px;overflow:hidden;background:#000}
-#b img{display:block;width:100%;aspect-ratio:16/9;object-fit:cover}
-</style>
-<div id="b"><img src="data:image/jpeg;base64,__IMG__" alt=""></div>
-<script>
-const box=document.getElementById('b');
-const KIND=__KIND__;
-const SRC=__SRC__;
-const PL=__PL__;
-const POSTER="data:image/jpeg;base64,__IMG__";
-const ME='h'+Math.random().toString(36).slice(2);
-let timer=null;
-function fit(){const h=Math.ceil(box.getBoundingClientRect().height);
-  if(window.frameElement)window.frameElement.style.height=h+'px';}
-/* Install the player builder in the app page itself, so the <video>/<iframe>
-   is created from the page's own context and muted autoplay is allowed. */
-function page(){try{const w=window.parent;
-  if(!w.__hoverPlay){
-    const s=w.document.createElement('script');
-    s.textContent=__PLAYER_JS__;
-    w.document.head.appendChild(s);}
-  return w;}catch(e){return null;}}
-function start(){if(timer)return;
-  timer=setTimeout(function(){timer=null;
-    const w=page();if(!w||!w.__hoverPlay)return;
-    const el=window.frameElement;if(!el)return;
-    const r=el.getBoundingClientRect();
-    try{w.__hoverPlay(KIND,SRC,[r.left,r.top,r.width,r.height],ME,POSTER,PL);}catch(e){}
-    fit();},120);}
-box.addEventListener('mouseenter',start);
-box.addEventListener('mouseleave',function(){
-  if(timer){clearTimeout(timer);timer=null;}});
-addEventListener('resize',fit);fit();
-setInterval(function(){
-  if(!window.frameElement||!window.frameElement.isConnected){
-    try{window.parent.__hoverStop(ME);}catch(e){}}},1000);
-</script>"""
-
-
-def hover_cover(r) -> None:
-    """Thumbnail that plays a muted preview while the cursor rests on it."""
-    if not st.session_state.get("hover_preview", True):
-        show_cover(r["thumbnail"], r["platform"])
-        return
-    desc = preview(r)
-    data = cover(r["thumbnail"], r["platform"])
-    if not desc or not data:
-        show_cover(r["thumbnail"], r["platform"])
-        return
-    html = (HOVER_HTML
-            .replace("__PLAYER_JS__", json.dumps(HOVER_PLAYER_JS))
-            .replace("__KIND__", json.dumps(desc["kind"]))
-            .replace("__SRC__", json.dumps(desc["src"]))
-            .replace("__PL__", json.dumps(desc.get("pl", "")))
-            .replace("__IMG__", base64.b64encode(data).decode("ascii")))
-    st.iframe(html, height=170)
 
 
 def cards_per_page() -> int:
@@ -1068,13 +556,13 @@ def gallery(df: pd.DataFrame) -> None:
 
     chunk = df.iloc[:shown]
 
-    prefetch_hover(chunk.to_dict("records"))
+    prefetch_covers(chunk.to_dict("records"))
 
     for i in range(0, len(chunk), 4):
         cols = st.columns(4)
         for col, (_, r) in zip(cols, chunk.iloc[i:i + 4].iterrows()):
             with col:
-                hover_cover(r)
+                show_cover(r["thumbnail"], r["platform"])
                 st.markdown(badge_html(r["platform"]), unsafe_allow_html=True)
                 st.markdown(f"**{r['title'][:55]}{'…' if len(r['title']) > 55 else ''}**")
                 st.caption(f"👤 {r['author'] or '—'}\n\n"
@@ -1133,12 +621,6 @@ with st.sidebar:
         key=CARDS_KEY,
         help="How many more cards appear each time you scroll to the bottom "
              "(4-column grid, so rows × 4).")
-    st.toggle("Hover preview", value=True, key="hover_preview",
-              help="Play a muted preview after the cursor rests on a cover. "
-                   "Febspot and Rumble stream their MP4 from the CDN, Odysee "
-                   "and the rest use their embed player. Dailymotion needs the "
-                   "local media proxy, so it only previews while the app runs "
-                   "on your own machine.")
 
     st.markdown("**Filters** — applied inside each platform's search")
     st.selectbox("Upload date", list(DATE_WINDOWS), key="q_upload")

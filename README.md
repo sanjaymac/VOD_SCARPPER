@@ -2,7 +2,7 @@
 
 One keyword -> Dailymotion, Bilibili, Bilibili TV, Odysee, VK Video, OK.ru,
 Rumble, Febspot, PeerTube, Internet Archive, Vimeo, Lykstage, TikTok.
-Covers, hover previews, per-platform filters, CSV/JSON export.
+Thumbnails, per-platform filters, CSV/JSON export.
 
 ## Files to upload (flat, no folders)
 
@@ -51,17 +51,6 @@ Only Rumble uses `RUMBLE_PROXY`. Setting `HTTPS_PROXY` instead routes *every*
 platform through it. A failed attempt is remembered for five minutes, so the
 sidebar does not stall on every search while the host stays blocked.
 
-## Hover previews
-
-| Platform | Preview |
-| --- | --- |
-| Febspot | direct CDN MP4, played in the page |
-| Rumble | HLS master inlined as a blob, segments come from the CORS-open CDN |
-| Odysee | its own `/embed/` player, autoplay + muted |
-| TikTok | its official `player/v1` embed, autoplay + muted |
-| Bilibili, Bilibili TV, VK, OK.ru, PeerTube, Internet Archive, Vimeo | their embed player, autoplay + muted |
-| Dailymotion | **cover only on Cloud** — its CDN sends no CORS headers, so its HLS only plays through the local media proxy that exists when the app runs on your own machine |
-
 ## TikTok (opt-in)
 
 TikTok is not in the default selection. Its search API refuses plain HTTP
@@ -70,10 +59,13 @@ your account first`), signed or not, so the adapter does what a person does:
 it opens `tiktok.com/search` in headless Chromium and reads the JSON the page
 itself receives. **No account and no manual cookies.**
 
-* `packages.txt` installs `nodejs`, `npm` and `chromium`.
+* `packages.txt` installs `nodejs`, `npm`, `chromium`, `xvfb` and
+  `fonts-liberation`.
 * On the first TikTok search the adapter runs `npm install puppeteer-core`
-  (~2 MB, no browser download) and then drives the system Chromium. That takes
-  a few seconds and repeats after each reboot.
+  (~2 MB, no browser download), starts a virtual X server (Xvfb) and then
+  drives **headful** Chromium inside it. Headful matters: TikTok serves
+  anonymous keyword search to a real window and withholds it from headless
+  Chromium. Setup takes a few seconds and repeats after each reboot.
 * The browser keeps a guest profile in `tiktok_tools/profile-vod`, so TikTok
   sees a normal visitor rather than a bare HTTP client.
 * `tiktok.com` is geo-blocked in India, so a local run needs a VPN or an
