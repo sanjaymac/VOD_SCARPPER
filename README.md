@@ -1,7 +1,7 @@
 # Multi-Platform Video Search (VOD) — Streamlit Cloud upload
 
 One keyword -> Dailymotion, Bilibili, Bilibili TV, Odysee, VK Video, OK.ru,
-Rumble, Febspot, PeerTube, Internet Archive, Vimeo, Lykstage, TikTok.
+Rumble, BitChute, Febspot, PeerTube, Internet Archive, Vimeo, Lykstage, TikTok.
 Thumbnails, per-platform filters, CSV/JSON export.
 
 ## Files to upload (flat, no folders)
@@ -85,7 +85,8 @@ itself receives. **No account and no manual cookies.**
 
 - Platforms are searched concurrently with a 240 s cap; the sidebar shows each
   platform's status while results stream in.
-- Covers are fetched server-side (some CDNs reject foreign `Referer`s) and
-  cached for an hour.
-- Febspot and Rumble need one HTML/JSON lookup per video; the visible batch is
-  warmed in parallel before the cards render.
+- Covers are fetched server-side in parallel (some CDNs reject foreign
+  `Referer`s) and cached for an hour.
+- BitChute sits behind Cloudflare and its search endpoint throttles bursts. If
+  it reports HTTP 429/403 on Cloud, set `HTTPS_PROXY` (or run the app on your
+  own machine); the other platforms are unaffected.

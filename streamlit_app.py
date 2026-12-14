@@ -76,6 +76,7 @@ REFERERS = {
     "vk": "https://vk.com/",
     "okru": "https://ok.ru/",
     "rumble": "https://rumble.com/",
+    "bitchute": "https://www.bitchute.com/",
     "lykstage": "https://lykstage.com/",
     "dailymotion": "https://www.dailymotion.com/",
     "febspot": "https://www.febspot.com/",
@@ -92,6 +93,7 @@ PLATFORM_NAMES = {
     "vk": "VK Video",
     "okru": "OK.ru",
     "rumble": "Rumble",
+    "bitchute": "BitChute",
     "febspot": "Febspot",
     "peertube": "PeerTube",
     "archive": "Internet Archive",
@@ -107,6 +109,7 @@ PLATFORM_COLORS = {
     "vk": "#0077ff",
     "okru": "#ee8208",
     "rumble": "#85c742",
+    "bitchute": "#c1121f",
     "febspot": "#22c55e",
     "peertube": "#f1680d",
     "archive": "#4b5563",
@@ -604,8 +607,8 @@ def clear_result_filters():
 
 st.title("🌐 Multi-Platform Video Search")
 st.caption("One keyword → Dailymotion · Bilibili · Bilibili TV · Odysee · VK Video · "
-           "OK.ru · Rumble · Febspot · PeerTube · Internet Archive · Vimeo · Lykstage · "
-           "TikTok (covers + inline player + filters + export)")
+           "OK.ru · Rumble · BitChute · Febspot · PeerTube · Internet Archive · Vimeo · "
+           "Lykstage · TikTok (covers + inline player + filters + export)")
 
 with st.sidebar:
     st.header("Search")
