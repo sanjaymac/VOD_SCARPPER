@@ -874,6 +874,13 @@ def grow_count(key: str, total: int) -> None:
     st.session_state[key] = box
 
 
+def show_all(key: str, total: int) -> None:
+    """Render every loaded card at once, no scrolling or repeated clicks."""
+    box = st.session_state.get(key) or {}
+    box["n"] = total
+    st.session_state[key] = box
+
+
 def autoload(button_text: str, nonce: str) -> None:
     """1px sentinel that clicks the matching button when it scrolls into view."""
     html = AUTOLOAD_JS.replace("__LABEL__", json.dumps(button_text))
@@ -892,10 +899,17 @@ def more_footer(key: str, total: int, shown: int, label: str,
         unsafe_allow_html=True)
     if rest <= 0:
         return
-    if st.button(f"⬇ {label} ({min(per, rest)} more)",
-                 key=f"{key}_more", width="stretch"):
-        grow_count(key, total)
-        st.rerun()
+    left, right = st.columns([3, 2])
+    with left:
+        if st.button(f"⬇ {label} ({min(per, rest)} more)",
+                     key=f"{key}_more", width="stretch"):
+            grow_count(key, total)
+            st.rerun()
+    with right:
+        if st.button(f"⏬ Show all {total}", key=f"{key}_all",
+                     width="stretch", help="Render every loaded card at once"):
+            show_all(key, total)
+            st.rerun()
     autoload(label, nonce=f"{key}-{shown}")
 
 
@@ -1037,6 +1051,20 @@ def gallery(df: pd.DataFrame) -> None:
            tuple(sorted(st.session_state.get("q_platforms") or ())),
            total, df["key"].iloc[0] if total else "")
     shown = scroll_count("gallery_visible", sig, total)
+
+    # A visible escape hatch at the top: the grid is lazy so that 200 rows do
+    # not all mount at once, but one click must still be able to show them all.
+    if shown < total:
+        top_l, top_r = st.columns([3, 2], vertical_alignment="center")
+        with top_l:
+            st.caption(f"Showing **{shown}** of **{total}** videos — "
+                       "more load as you scroll.")
+        with top_r:
+            if st.button(f"⏬ Show all {total}", key="gallery_all_top",
+                         width="stretch",
+                         help="Render every loaded video at once"):
+                show_all("gallery_visible", total)
+                st.rerun()
 
     chunk = df.iloc[:shown]
 
@@ -1230,14 +1258,18 @@ if "df" in st.session_state:
     )
 
     m1, m2, m3, m4 = st.columns(4)
-    m1.metric("Results", len(df_all))
-    m2.metric("Showing", len(view_df))
+    m1.metric("Loaded", len(df_all))
+    m2.metric("Matching", len(view_df))
     m3.metric("Platforms hit", view_df["platform"].nunique())
     m4.metric("Views", f"{int(view_df['views'].sum()):,}")
 
     counts = " · ".join(f"{pname(p)} {n}" for p, n in
                         df_all["platform"].value_counts().items())
     st.caption(f"**{len(view_df)}** of {len(df_all)} loaded videos — {counts}")
+
+    if len(view_df) < len(df_all):
+        st.caption(f"{len(df_all) - len(view_df)} hidden by the result filters — "
+                   "use **♻ Clear result filters** in the sidebar to see them.")
 
     if applied.describe():
         st.caption(f"🔎 searched with: {applied.describe()}")
